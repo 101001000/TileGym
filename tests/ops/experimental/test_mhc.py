@@ -6,6 +6,7 @@ import pytest
 import torch
 
 import tilegym
+from tilegym.backend import is_backend_available
 from tests import common
 
 X_DTYPE = torch.bfloat16
@@ -62,6 +63,8 @@ class Test_MHC(common.PyTestCase):
         return x_next.to(x.dtype).view(B, nC)
 
     _backends = ["cutile"]
+    if is_backend_available("tiletranslation"):
+        _backends = _backends + ["tiletranslation"]
 
     @pytest.mark.parametrize(
         "m, k, n",

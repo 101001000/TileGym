@@ -33,6 +33,8 @@ class Test_RMSNorm(common.PyTestCase):
     _backends = ["cutile", "triton"]
     if is_backend_available("tilecpp"):
         _backends = _backends + ["tilecpp"]
+    if is_backend_available("tiletranslation"):
+        _backends = _backends + ["tiletranslation"]
     _perf_frameworks = _backends + ["pytorch"]
 
     @pytest.mark.parametrize(

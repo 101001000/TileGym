@@ -10,8 +10,11 @@ import torch
 import tilegym
 from tests import common
 from tilegym.backend import set_backend
+from tilegym.backend import is_backend_available
 
 _backends = ["cutile"]
+if is_backend_available("tiletranslation"):
+    _backends = _backends + ["tiletranslation"]
 
 
 def _generate_indices(B, S, H_kv, topk, S_kv, device):

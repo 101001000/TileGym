@@ -13,6 +13,8 @@ from tilegym.backend import set_backend
 from .. import common
 
 _backends = ["cutile", "triton"]
+if is_backend_available("tiletranslation"):
+    _backends = _backends + ["tiletranslation"]
 if is_backend_available("tilecpp"):
     _backends = _backends + ["tilecpp"]
 _perf_frameworks = _backends + ["pytorch"]

@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import cuda.tile as ct
 from cuda.tile.compilation import CallingConvention, KernelSignature, export_kernel
 from cuda.tile.compilation._signature import ArrayConstraint, ConstantConstraint, ScalarConstraint
+from cuda.tile.compilation._signature import ListConstraint
 from cuda.tile._annotated_function import HomogeneousTupleNode, HeterogeneousTupleNode
 
 from tilegym.ops.cache_utils import get_cache_dir
@@ -36,6 +37,8 @@ _TORCH_TO_CT_DTYPE = {
     torch.bfloat16: ct.bfloat16,
     torch.float32: ct.float32,
     torch.float64: ct.float64,
+    torch.float8_e4m3fn: ct.float8_e4m3fn,
+    torch.float8_e5m2: ct.float8_e5m2,
 }
 
 _INT32_MAX = 2**31 - 1
@@ -139,7 +142,20 @@ def signature_from_args(kernel, kernel_args, calling_convention: CallingConventi
     for ann, arg in zip(annotations, kernel_args):
         if isinstance(ann, (HomogeneousTupleNode, HeterogeneousTupleNode)):
             raise NotImplementedError("Tuple kernel parameters are not supported yet")
-        if isinstance(arg, torch.Tensor):
+        if isinstance(arg, (list, tuple)):
+            # List-of-tensors kernel parameter (e.g. group GEMM's As/Bs/Cs):
+            # all elements must be tensors with a shared ArrayConstraint.
+            if not arg or not all(isinstance(t, torch.Tensor) for t in arg):
+                raise TypeError(f"List kernel parameter must be a non-empty list of tensors, got {arg!r}")
+            element = _array_constraint_from_tensor(arg[0])
+            parameters.append(
+                ListConstraint(
+                    element,
+                    alias_groups=(),
+                    elements_may_alias=True,
+                )
+            )
+        elif isinstance(arg, torch.Tensor):
             parameters.append(_array_constraint_from_tensor(arg))
         elif ann.constant:
             parameters.append(ConstantConstraint(value=arg))
@@ -211,7 +227,7 @@ def translate_tileir(mlir_path, output_path, cfg=None):
         [
             "triton-cuda-tile-opt",
             str(mlir_path),
-            f"--pass-pipeline=builtin.module({pass_name},reconcile-unrealized-casts)",
+            f"--pass-pipeline=builtin.module({pass_name},math-expand-ops{{ops=tanh}},reconcile-unrealized-casts)",
             "-o",
             str(output_path),
         ],
@@ -234,6 +250,14 @@ def _kernel_cache_key(kernel_args, hints, cfg=None):
             stride = "x".join(map(str, arg.stride()))
             dtype = str(arg.dtype).removeprefix("torch.")
             parts.append(f"{dtype}_{shape}_s{stride}")
+        elif isinstance(arg, (list, tuple)):
+            # List-of-tensors parameter: key on each element's metadata, not
+            # on str(arg) (which embeds tensor contents and produces
+            # megabyte-long, non-deterministic cache paths).
+            parts.append("list[" + ";".join(
+                _kernel_cache_key([t], None) if isinstance(t, torch.Tensor) else repr(t)
+                for t in arg
+            ) + "]")
         else:
             parts.append(str(arg))
 
@@ -330,6 +354,7 @@ _compiled_kernel_cache = {}
 
 def launch(stream, grid, kernel, kernel_args):
     translator_cfg = None #TODO: Load config from environment
+    _ensure_allocator()
     name = kernel._annotated_function.pyfunc.__name__
     with stream:
         target_hints = kernel._compiler_options.hints_by_target()
@@ -351,6 +376,7 @@ def launch(stream, grid, kernel, kernel_args):
         return compiled
 
 def invoke_triton_kernel(stream, grid, kernel, *kernel_args, hints=None, cfg=None):
+    _ensure_allocator()
     if len(kernel_args) == 1 and isinstance(kernel_args[0], tuple):
             kernel_args = kernel_args[0]
 
@@ -392,6 +418,41 @@ def multi_processor_count():
         raise RuntimeError("No supported GPU backend available for multi_processor_count")
 
 
+import collections
+
+# Deserializer tables must outlive the async launch that consumes them: the
+# launcher drops its args tuple right after enqueue, and a later allocation
+# (e.g. autograd workspace) may reuse the freed memory while the kernel is
+# still running -> misaligned/garbage reads. A bounded ring of references
+# keeps the last tables alive; entries older than 128 launches are long done.
+_LIVE_TABLES = collections.deque(maxlen=128)
+
+
+def _list_descriptor_table(tensors: list) -> torch.Tensor:
+    """Serialize a list-of-tensors kernel parameter for the exported Triton kernel.
+
+    The cuTile exporter lowers a list parameter to a device-side int64
+    *descriptor table* plus the element count: the exported Triton signature
+    is ``(ptr<i64>, i32)``, and the kernel indexes the table with
+    ``make_tensor_descriptor ptr, [count, 1 + 2*ndim], strides=[1+2*ndim, 1]``,
+    one row per tensor: ``[data_ptr, *shape, *strides]`` (5 columns for 2-D
+    tensors — matches the ``?x5xi64`` view in the generated TTIR).
+    """
+    if not tensors or not all(isinstance(t, torch.Tensor) for t in tensors):
+        raise TypeError(f"List kernel parameter must be a non-empty list of tensors, got {tensors!r}")
+    ndim = tensors[0].ndim
+    if any(t.ndim != ndim for t in tensors):
+        raise TypeError("List kernel parameter tensors must all have the same rank")
+    flat = []
+    for t in tensors:
+        flat.append(t.data_ptr())
+        flat.extend(t.shape)
+        flat.extend(t.stride())
+    table = torch.tensor(flat, dtype=torch.int64, device=tensors[0].device)
+    _LIVE_TABLES.append(table)
+    return table
+
+
 def _launch_args(kernel, kernel_args):
     args = []
 
@@ -399,7 +460,12 @@ def _launch_args(kernel, kernel_args):
         if ann.constant:
             continue
 
-        if isinstance(arg, torch.Tensor):
+        if isinstance(arg, (list, tuple)):
+            # List-of-tensors parameter: the exported kernel takes the
+            # serialized descriptor table + the element count.
+            args.append(_list_descriptor_table(arg))
+            args.append(len(arg))
+        elif isinstance(arg, torch.Tensor):
             args.extend((arg, *arg.shape, *arg.stride()))
         else:
             args.append(arg)
@@ -408,11 +474,14 @@ def _launch_args(kernel, kernel_args):
 
 
 def exhaustive_search(
-    configs, stream, grid_fn, kernel, args_fn, hints_fn, *,
+    configs, stream, grid_fn, kernel, args_fn, hints_fn=None, *,
     quiet=False,
     single_run_timeout_sec=None,
     flush_l2=True
 ):
+    if hints_fn is None:
+        # Match cuda.tile.tune's contract: no hints → default hints (empty).
+        hints_fn = lambda cfg: {}
     translation_cfg = None
     best_time = float("inf")
     best_cfg = None
@@ -424,7 +493,28 @@ def exhaustive_search(
 
         grid = grid_fn(cfg)
 
-        device_module = getattr(torch, kernel_args[0].device.type)
+        # args may pass tensors wrapped in lists (e.g. group GEMM's
+        # group_A/group_B/group_C); find the first real tensor for the device.
+        first_tensor = next(
+            (a for a in kernel_args if isinstance(a, torch.Tensor)),
+            None,
+        )
+        if first_tensor is None:
+            first_tensor = next(
+                (
+                    t
+                    for arg in kernel_args
+                    if isinstance(arg, (list, tuple))
+                    for t in arg
+                    if isinstance(t, torch.Tensor)
+                ),
+                None,
+            )
+        if first_tensor is None:
+            raise TypeError(
+                f"exhaustive_search: no torch.Tensor found in kernel_args ({type(kernel_args[0])} first)"
+            )
+        device_module = getattr(torch, first_tensor.device.type)
 
         with device_module.stream(stream):
             compiled = invoke_triton_kernel(
@@ -454,3 +544,19 @@ def _allocate_scratch(size, alignment, stream):
 
 
 triton.set_allocator(_allocate_scratch)
+
+
+def _ensure_allocator():
+    """Make Triton's scratch allocator visible in the current context.
+
+    ``triton.set_allocator`` stores the allocator in a ``ContextVar``: values
+    set at import time (main thread) are invisible to *other* threads —
+    notably autograd's backward worker threads, which start with fresh
+    contexts and therefore hit the NullAllocator ("no allocator was set").
+    Re-setting it here (cheap, idempotent) pins the allocator into whichever
+    context is launching the kernel.
+    """
+    from triton.runtime._allocation import _allocator
+
+    if isinstance(_allocator.get(), triton.runtime._allocation.NullAllocator):
+        _allocator.set(_allocate_scratch)

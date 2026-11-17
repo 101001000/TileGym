@@ -39,6 +39,8 @@ def get_cat_tensors(shapes, dtype, device):
 
 class Test_CAT(common.PyTestCase):
     _backends = ["cutile"]
+    if is_backend_available("tiletranslation"):
+        _backends = _backends + ["tiletranslation"]
     _perf_backends = _backends + ["pytorch"]
 
     @staticmethod

@@ -6,12 +6,15 @@ import pytest
 import torch
 
 import tilegym
+from tilegym.backend import is_backend_available
 
 from .. import common
 
 
 class Test_LinearGluactLinear(common.PyTestCase):
     _backends = ["cutile"]
+    if is_backend_available("tiletranslation"):
+        _backends = _backends + ["tiletranslation"]
     _perf_backends = _backends + ["pytorch"]
 
     def _prepare_data(

@@ -43,6 +43,8 @@ class Test_SplitkReduce(common.PyTestCase):
     _backends = ["cutile"]
     if is_backend_available("tilecpp"):
         _backends = _backends + ["tilecpp"]
+    if is_backend_available("tiletranslation"):
+        _backends = _backends + ["tiletranslation"]
     _perf_frameworks = _backends + ["pytorch"]
 
     @pytest.mark.parametrize("batch_size", [1, 2])  # Match MLA workload

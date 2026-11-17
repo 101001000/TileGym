@@ -22,6 +22,8 @@ USE_FULL_CONFIG = os.environ.get("USE_FULL_CONFIG", "0") == "1"
 
 # Backends exercised by the tests.
 _backends = ["triton", "cutile"]
+if is_backend_available("tiletranslation"):
+    _backends = _backends + ["tiletranslation"]
 
 _test_backends = ["triton", "cutile"]
 

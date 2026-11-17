@@ -17,6 +17,8 @@ from .. import common
 _GLU_ACTIVATIONS = frozenset({"swiglu", "geglu", "reglu"})
 
 _backends = ["cutile"]
+if is_backend_available("tiletranslation"):
+    _backends = _backends + ["tiletranslation"]
 
 _PERF_FRAMEWORKS = ["cutile", "pytorch"]
 

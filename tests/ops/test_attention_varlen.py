@@ -12,10 +12,13 @@ import torch
 
 import tilegym
 from tilegym.ops import fmha_varlen
+from tilegym.backend import is_backend_available
 
 from .. import common
 
 _backends = ["cutile"]
+if is_backend_available("tiletranslation"):
+    _backends = _backends + ["tiletranslation"]
 _perf_backends = _backends + ["pytorch"]
 
 

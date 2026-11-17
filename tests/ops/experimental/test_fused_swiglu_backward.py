@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from tilegym import set_backend
 from tilegym.ops.fused_mlp import PartiallyFusedSwiGLUMLP
+from tilegym.backend import is_backend_available
 
 from ... import common
 
@@ -33,6 +34,8 @@ class Test_FusedSwiGLUBackward(common.PyTestCase):
         return F.linear(glu_out, down_proj_weight)
 
     _backends = ["cutile"]
+    if is_backend_available("tiletranslation"):
+        _backends = _backends + ["tiletranslation"]
 
     # Regular shapes (power-of-2)
     @pytest.mark.parametrize(

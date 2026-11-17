@@ -476,6 +476,8 @@ class Test_FMHA_Backward_Numerical(common.PyTestCase):
     """Numerical gradient tests for Flash Attention backward."""
 
     _backends = ["cutile"]
+    if is_backend_available("tiletranslation"):
+        _backends = _backends + ["tiletranslation"]
 
     @pytest.mark.parametrize("backend", _backends)
     def test_op_numerical_gradient_check(self, backend, arch):

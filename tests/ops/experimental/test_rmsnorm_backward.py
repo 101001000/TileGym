@@ -7,6 +7,7 @@ import torch
 
 import tilegym
 from tilegym.ops import get_rms_norm_module
+from tilegym.backend import is_backend_available
 
 from ... import common
 
@@ -81,6 +82,8 @@ class Test_RMSNormAutogradBackward(common.PyTestCase):
         return out.to(input.dtype)
 
     _backends = ["cutile"]
+    if is_backend_available("tiletranslation"):
+        _backends = _backends + ["tiletranslation"]
 
     @pytest.mark.parametrize(
         "m, n, dtype",

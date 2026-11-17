@@ -1,4 +1,4 @@
-from . import translator as ts
+from tilegym.ops.tiletranslation import translator as ts
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # SPDX-License-Identifier: MIT
@@ -134,7 +134,7 @@ def _swiglu_backward(dc, a, b):
     da = torch.empty_like(a)
     db = torch.empty_like(b)
 
-    NUM_SMS = torch.cuda.get_device_properties("cuda").multi_processor_count
+    NUM_SMS = ts.multi_processor_count()
     TILE_N = _ceildiv(NUM_SMS, n_rows)
     TILE_SIZE = next_power_of_2(int(n_cols / TILE_N))
     grid = (n_rows, _ceildiv(n_cols, TILE_SIZE), 1)

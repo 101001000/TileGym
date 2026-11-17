@@ -11,6 +11,7 @@ import tilegym
 import tilegym.ops
 from tests import common
 from tilegym.backend import set_backend
+from tilegym.backend import is_backend_available
 
 FP4_MAX = 6.0
 FP8_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
@@ -37,6 +38,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 _backends = ["cutile"]
+if is_backend_available("tiletranslation"):
+    _backends = _backends + ["tiletranslation"]
 
 
 class TestNVFP4Quantize(common.PyTestCase):

@@ -25,6 +25,8 @@ class Test_SiLUAndMul(common.PyTestCase):
         _backends = _backends + ["tilecpp"]
     if is_backend_available("cutile-rs"):
         _backends = _backends + ["cutile-rs"]
+    if is_backend_available("tiletranslation"):
+        _backends = _backends + ["tiletranslation"]
     _perf_frameworks = _backends + ["pytorch"]
 
     @pytest.mark.parametrize(

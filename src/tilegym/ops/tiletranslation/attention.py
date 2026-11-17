@@ -1,4 +1,4 @@
-from . import translator as ts
+from tilegym.ops.tiletranslation import translator as ts
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # SPDX-License-Identifier: MIT
@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import cuda.tile as ct
 import torch
 from cuda.tile import RoundingMode as RMd
-from .translator import exhaustive_search
+from tilegym.ops.tiletranslation.translator import exhaustive_search
 
 from tilegym.autotune import is_autotune_disabled
 from tilegym.backend import register_impl
@@ -184,7 +184,7 @@ def _fmha_autotune_configs(head_dim: int | None = None):
     """
     Iterator of autotune configurations for FMHA forward kernel.
     """
-    gpu_capability = torch.cuda.get_device_capability()
+    gpu_capability = ts.get_device_capability()
 
     if gpu_capability in [(12, 0), (12, 1)]:
         # sm120, sm121

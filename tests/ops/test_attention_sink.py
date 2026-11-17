@@ -16,6 +16,8 @@ from tilegym.backend import set_backend
 from .. import common
 
 _backends = ["cutile"]
+if is_backend_available("tiletranslation"):
+    _backends = _backends + ["tiletranslation"]
 if is_backend_available("tilecpp"):
     _backends = _backends + ["tilecpp"]
 if is_backend_available("cutile-rs"):

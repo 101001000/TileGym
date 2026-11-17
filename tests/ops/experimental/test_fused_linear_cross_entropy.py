@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from tilegym.backend import set_backend
 from tilegym.ops import fused_linear_cross_entropy
+from tilegym.backend import is_backend_available
 
 from ... import common
 
@@ -22,6 +23,8 @@ class TestFusedLinearCrossEntropy(common.PyTestCase):
         return F.cross_entropy(logits, target, ignore_index=ignore_index, reduction=reduction)
 
     _backends = ["cutile"]
+    if is_backend_available("tiletranslation"):
+        _backends = _backends + ["tiletranslation"]
 
     @pytest.mark.parametrize(
         "batch,seq_len,hidden_size,vocab_size,dtype,reduction",

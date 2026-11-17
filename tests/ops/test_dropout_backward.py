@@ -6,6 +6,7 @@ import pytest
 import torch
 
 import tilegym
+from tilegym.backend import is_backend_available
 
 from .. import common
 
@@ -29,6 +30,8 @@ def reference_mask(shape, seed, p, device):
 
 class Test_DropoutBackward(common.PyTestCase):
     _backends = ["cutile"]
+    if is_backend_available("tiletranslation"):
+        _backends = _backends + ["tiletranslation"]
 
     @pytest.mark.parametrize("backend", _backends)
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])

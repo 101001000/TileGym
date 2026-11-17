@@ -136,7 +136,7 @@ def fused_experts_impl(
     topk_ids: [batch_size * seq_len, top_k] (9, 6)
     """
     _backend = get_current_backend()
-    if _backend == "cutile":
+    if _backend == "cutile" or _backend == "tiletranslation":
         config = {
             "TILE_SIZE_M": 128,
             "TILE_SIZE_N": 128,
@@ -241,7 +241,7 @@ def fused_experts_impl(
         curr_topk_weights = topk_weights[begin_chunk_idx:end_chunk_idx]
 
         _backend = get_current_backend()
-        if _backend == "cutile":
+        if _backend == "cutile" or _backend == "tiletranslation":
             block_size = config.get("TILE_SIZE_M", 128)
         elif _backend == "tilecpp":
             block_size = config.get("BLOCK_SIZE_M", 128)

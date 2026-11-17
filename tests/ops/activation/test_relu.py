@@ -19,6 +19,8 @@ class Test_ReLU(common.PyTestCase):
     _backends = ["cutile"]
     if is_backend_available("tilecpp"):
         _backends = _backends + ["tilecpp"]
+    if is_backend_available("tiletranslation"):
+        _backends = _backends + ["tiletranslation"]
     _perf_backends = _backends + ["pytorch"]
 
     @pytest.mark.parametrize(

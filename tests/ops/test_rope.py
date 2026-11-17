@@ -49,6 +49,8 @@ class Test_RoPE(common.PyTestCase):
         _backends = _backends + ["tilecpp"]
     if is_backend_available("droptokens"):
         _backends = _backends + ["droptokens"]
+    if is_backend_available("tiletranslation"):
+        _backends = _backends + ["tiletranslation"]
     _perf_backends = _backends + ["pytorch"]
 
     @pytest.mark.parametrize(
