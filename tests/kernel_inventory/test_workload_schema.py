@@ -5,17 +5,14 @@
 from __future__ import annotations
 
 import copy
-import os
-import subprocess
-import sys
-from pathlib import Path
 from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
+from tilegym.kernel_inventory import _definition_schema_compat as definition_compat
 from tilegym.kernel_inventory import _workload_schema_compat as compat
-from tilegym.kernel_inventory.schema import USING_CANONICAL_WORKLOAD_SCHEMA
+from tilegym.kernel_inventory import schema
 from tilegym.kernel_inventory.schema import workload_model_dump
 from tilegym.kernel_inventory.schema import workload_model_validate
 
@@ -75,6 +72,11 @@ _ACCEPTED_WORKLOADS = [
     pytest.param(_workload(inputs={"x": {"type": "custom"}}), id="custom"),
     pytest.param(_workload(weight=3.5), id="positive-weight"),
     pytest.param(
+        _workload(inputs={"x": {"type": "custom"}}, custom_inputs_kwargs={"mode": "stress", "n": [1, 2]}),
+        id="custom-inputs-kwargs",
+    ),
+    pytest.param(_workload(benchmark_cudagraph=True), id="benchmark-cudagraph"),
+    pytest.param(
         {
             "uuid": "52bedf2e-bdbc-4618-9f38-a592a4de71aa",
             "axes": {"B": 2},
@@ -129,6 +131,9 @@ _REJECTED_WORKLOADS = [
     pytest.param(_workload(weight=0.0), id="zero-weight"),
     pytest.param(_workload(weight=float("inf")), id="infinite-weight"),
     pytest.param(_workload(custom_correctness_kwargs={"threshold": float("nan")}), id="nonfinite-kwargs"),
+    pytest.param(_workload(custom_inputs_kwargs={"threshold": float("inf")}), id="nonfinite-inputs-kwargs"),
+    pytest.param(_workload(custom_inputs_kwargs={"blob": "x" * (256 * 1024)}), id="oversized-inputs-kwargs"),
+    pytest.param(_workload(benchmark_cudagraph="true"), id="non-strict-benchmark-cudagraph"),
 ]
 
 
@@ -144,11 +149,12 @@ def test_public_compat_workload_rejects_invalid_contract(payload):
         compat.Workload.model_validate(payload)
 
 
-def test_schema_adapter_uses_fallback_when_canonical_dependency_is_absent():
-    if USING_CANONICAL_WORKLOAD_SCHEMA:
-        pytest.skip("internal environment has the canonical schema package")
+def test_schema_adapter_exports_build_workload_and_definition_models():
+    expected_workload = compat.Workload
+    expected_definition = definition_compat.Definition
 
+    assert schema.Workload is expected_workload
+    assert schema.Definition is expected_definition
     workload = workload_model_validate(_BASE_WORKLOAD)
-
-    assert isinstance(workload, compat.Workload)
+    assert isinstance(workload, expected_workload)
     assert workload_model_dump(workload)["eval_mode"] == "full"

@@ -229,6 +229,7 @@ def dropout(
 def softmax(
     x: torch.Tensor,
     use_tma: bool = False,
+    use_online: Optional[bool] = None,
     **kwargs: Any,
 ):
     """
@@ -237,6 +238,7 @@ def softmax(
     Args:
         x: Input tensor of shape (M, N). Softmax is computed over the last dimension (N)
         use_tma: Whether to use TMA (Tensor Memory Accelerator) implementation
+        use_online: Backend hint for using online softmax accumulation (if supported)
         **kwargs: Additional arguments for backend-specific configurations
 
     Returns:
@@ -463,7 +465,9 @@ def fmha(
         scaling: Scale factor for attention scores (default: 1/sqrt(D))
         is_causal: Whether to apply causal masking
         **kwargs: Additional arguments, including:
-            - has_backward (bool): Whether backward pass is needed (default: False)
+            - has_backward (bool): The softmax log-sum-exp backward needs is always
+              saved when autograd may need it; True additionally forces it outside
+              autograd (default: False)
             - kernel_configs (dict): Backend-specific kernel configurations
 
     Returns:
@@ -1192,6 +1196,46 @@ def linear_gluact_linear(
         torch.Tensor: Output tensor (*, final_features)
     """
     raise NotImplementedError(f"linear_gluact_linear is not implemented for this backend: {get_current_backend()}")
+
+
+# ============================================================================
+# Non-DL Operations
+# ============================================================================
+
+
+@dispatch(
+    "fft",
+)
+def fft(
+    x: torch.Tensor,
+    decomp: Tuple[int, int, int],
+    W0: torch.Tensor,
+    W1: torch.Tensor,
+    W2: torch.Tensor,
+    T0: torch.Tensor,
+    T1: torch.Tensor,
+    atom: str,
+    BS: int,
+    occupancy: int,
+    **kwargs: Any,
+):
+    """
+    Fast Fourier Transform operation
+
+    Args:
+        x: Input tensor
+        decomp: Decomposition tuple
+        W0: Weight tensor 0
+        W1: Weight tensor 1
+        W2: Weight tensor 2
+        T0: Transform tensor 0
+        T1: Transform tensor 1
+        atom: Load-path hint; the cuTile backend ignores it
+        BS: Number of batch rows each block processes
+        occupancy: Occupancy value
+        **kwargs: Additional arguments for backend-specific configurations
+    """
+    raise NotImplementedError(f"FFT is not implemented for this backend: {get_current_backend()}")
 
 
 @dispatch(

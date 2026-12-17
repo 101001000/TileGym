@@ -7,9 +7,13 @@
 from __future__ import annotations
 
 import ast
+import copy
+import inspect
 import json
 import math
 import os
+from collections.abc import Mapping
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,6 +21,7 @@ from typing import Iterator
 from uuid import UUID
 
 from pydantic import ValidationError
+from safetensors.torch import load_file
 
 from tilegym.kernel_inventory.layout import definition_solution_paths_for_workload
 from tilegym.kernel_inventory.layout import inventory_coordinate
@@ -31,6 +36,8 @@ from tilegym.kernel_inventory.schema import SafetensorsInput
 from tilegym.kernel_inventory.schema import ScalarInput
 from tilegym.kernel_inventory.schema import StringInput
 from tilegym.kernel_inventory.schema import Workload
+from tilegym.kernel_inventory.schema import resolve_definition_axes
+from tilegym.kernel_inventory.schema import resolve_tensor_shape
 from tilegym.kernel_inventory.schema import workload_model_validate
 
 _WORKLOAD_FIELDS = {
@@ -39,8 +46,10 @@ _WORKLOAD_FIELDS = {
     "uuid",
     "tolerance",
     "custom_correctness_kwargs",
+    "custom_inputs_kwargs",
     "eval_mode",
     "weight",
+    "benchmark_cudagraph",
 }
 _REQUIRED_EXPLICIT_FIELDS = {"axes", "inputs", "uuid", "tolerance", "eval_mode"}
 _TOLERANCE_FIELDS = {
@@ -132,8 +141,13 @@ def validate_workload_against_definition(
         missing = sorted(variable_axes - workload_axes)
         unknown = sorted(workload_axes - variable_axes)
         raise KernelWorkloadError(f"{label}: Workload axes mismatch: missing={missing}, unknown_or_constant={unknown}")
-    if any(type(value) is not int or value < 0 for value in record.workload.axes.values()):
-        raise KernelWorkloadError(f"{label}: full-evaluation Workload axes must be concrete non-negative integers")
+    dynamic_axes = _dynamic_axes(record)
+    if any(type(value) is not int or value < 0 for value in _concrete_axes(record).values()):
+        raise KernelWorkloadError(f"{label}: Workload axes must be concrete non-negative integers")
+    for name, axis_range in dynamic_axes.items():
+        _validate_dynamic_axis(name, axis_range, axes, label)
+    if dynamic_axes and any(isinstance(descriptor, SafetensorsInput) for descriptor in record.workload.inputs.values()):
+        raise KernelWorkloadError(f"{label}: dynamic axes cannot be combined with safetensors inputs")
 
     workload_inputs = set(record.workload.inputs)
     definition_inputs = set(inputs)
@@ -141,6 +155,14 @@ def validate_workload_against_definition(
         missing = sorted(definition_inputs - workload_inputs)
         unknown = sorted(workload_inputs - definition_inputs)
         raise KernelWorkloadError(f"{label}: Workload inputs mismatch: missing={missing}, unknown={unknown}")
+    if record.workload.custom_correctness_kwargs and not definition.get("custom_correctness_entrypoint"):
+        raise KernelWorkloadError(
+            f"{label}: custom_correctness_kwargs require Definition.custom_correctness_entrypoint"
+        )
+    if record.workload.custom_inputs_kwargs and not any(
+        isinstance(descriptor, CustomInput) for descriptor in record.workload.inputs.values()
+    ):
+        raise KernelWorkloadError(f"{label}: custom_inputs_kwargs require custom inputs")
 
     none_defaults = _reference_none_defaults(definition.get("reference", ""))
     for name, descriptor in record.workload.inputs.items():
@@ -237,13 +259,17 @@ def materialize_workload_inputs(
     device: Any,
 ) -> tuple[dict[str, int], dict[str, Any]]:
     """Materialize concrete axes and inputs for one validated Workload row."""
-    definition_axes = _require_mapping(definition.get("axes"), "Definition.axes")
-    axes = {
-        name: spec["value"]
-        for name, spec in definition_axes.items()
-        if isinstance(spec, dict) and spec.get("type") == "const"
-    }
-    axes.update({name: int(value) for name, value in record.workload.axes.items()})
+    _require_mapping(definition.get("axes"), "Definition.axes")
+    if _dynamic_axes(record):
+        raise KernelWorkloadError(
+            f"{record.source_label}: TileGym runtime materialization does not yet support dynamic axes"
+        )
+    try:
+        axes = resolve_definition_axes(definition, {name: int(value) for name, value in record.workload.axes.items()})
+    except (TypeError, ValueError) as exc:
+        raise KernelWorkloadError(
+            f"{record.source_label}: Definition {definition.get('name')!r} cannot resolve {exc}"
+        ) from exc
 
     definition_inputs = _require_mapping(definition.get("inputs"), "Definition.inputs")
     materialized = {}
@@ -261,9 +287,168 @@ def materialize_workload_inputs(
             raise KernelWorkloadError(
                 f"{record.source_label}: TileGym runtime materialization does not yet support custom inputs"
             )
-        else:  # pragma: no cover - selected schema union prevents this
+        else:  # pragma: no cover - the InputSpec union prevents this
             raise KernelWorkloadError(f"{record.source_label}: unsupported input descriptor for {name!r}")
     return axes, materialized
+
+
+def materialize_custom_input_cases(
+    record: WorkloadRecord,
+    definition: dict[str, Any],
+    custom_inputs_fn: Any,
+    *,
+    torch: Any,
+    device: Any,
+    seed: int,
+) -> tuple[dict[str, int], list[tuple[str, dict[str, Any]]]]:
+    """Call ``Definition.custom_inputs_entrypoint`` for one custom-input row and validate every returned case.
+
+    Returns the resolved axes and ``(case_name, inputs)`` pairs. A single input mapping is one case named
+    ``"default"``; a sequence yields one case per item, named by its ``{"name", "inputs"}`` record or ``case_<i>``.
+    """
+    label = record.source_label
+    name = definition.get("custom_inputs_entrypoint")
+    if not name or not callable(custom_inputs_fn):
+        raise KernelWorkloadError(
+            f"{label}: custom_inputs_entrypoint {name!r} is not a callable in Definition.reference"
+        )
+    if _dynamic_axes(record):
+        raise KernelWorkloadError(f"{label}: TileGym runtime materialization does not yet support dynamic axes")
+    try:
+        axes = resolve_definition_axes(definition, {axis: int(value) for axis, value in record.workload.axes.items()})
+    except (TypeError, ValueError) as exc:
+        raise KernelWorkloadError(f"{label}: Definition {definition.get('name')!r} cannot resolve {exc}") from exc
+    scalars = {
+        input_name: descriptor.value
+        for input_name, descriptor in record.workload.inputs.items()
+        if isinstance(descriptor, ScalarInput)
+    }
+    raw_cases = _call_custom_inputs_fn(
+        custom_inputs_fn, {**axes, **scalars}, device, seed, record.workload.custom_inputs_kwargs, torch, label
+    )
+    definition_inputs = _require_mapping(definition.get("inputs"), "Definition.inputs")
+    none_defaults = _reference_none_defaults(definition.get("reference", ""))
+    cases = []
+    for case_name, inputs in _normalize_custom_input_cases(raw_cases, label):
+        case_label = f"{label} custom input case {case_name!r}"
+        missing = sorted(set(definition_inputs) - set(inputs))
+        extra = sorted(set(inputs) - set(definition_inputs))
+        if missing or extra:
+            raise KernelWorkloadError(f"{case_label}: inputs mismatch: missing={missing}, unknown={extra}")
+        materialized = {}
+        for input_name, spec in definition_inputs.items():
+            value = inputs[input_name]
+            input_label = f"{case_label}: input {input_name!r}"
+            if value is None:
+                if input_name not in none_defaults:
+                    raise KernelWorkloadError(
+                        f"{input_label} is None without an explicit None default in Definition.reference.run"
+                    )
+            elif spec.get("shape") is None:
+                _validate_scalar_dtype(value, spec.get("dtype"), input_label)
+            elif not isinstance(value, torch.Tensor):
+                raise KernelWorkloadError(f"{input_label} must be a tensor, got {type(value).__name__}")
+            else:
+                value = value.to(device)
+                expected_shape = _resolved_shape(spec, axes)
+                expected_dtype = resolve_torch_dtype(spec["dtype"], torch)
+                if tuple(value.shape) != expected_shape or value.dtype != expected_dtype:
+                    raise KernelWorkloadError(
+                        f"{input_label} expected shape={expected_shape} dtype={expected_dtype}, "
+                        f"got shape={tuple(value.shape)} dtype={value.dtype}"
+                    )
+            materialized[input_name] = value
+        context = {
+            **axes,
+            **{
+                input_name: value
+                for input_name, value in materialized.items()
+                if value is None or definition_inputs[input_name].get("shape") is None
+            },
+        }
+        _check_constraints(definition, context, case_label)
+        cases.append((case_name, materialized))
+    return axes, cases
+
+
+def _call_custom_inputs_fn(
+    custom_inputs_fn: Any,
+    axes_and_scalars: dict[str, Any],
+    device: Any,
+    seed: int,
+    kwargs: dict[str, Any],
+    torch: Any,
+    label: str,
+) -> Any:
+    """Pass ``seed`` the way the entrypoint declares it; seed the global RNG for legacy two-argument factories."""
+    kwargs = copy.deepcopy(dict(kwargs))
+    parameters = list(inspect.signature(custom_inputs_fn).parameters.values())
+    positional_kinds = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    named_kinds = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    positional = [parameter for parameter in parameters if parameter.kind in positional_kinds]
+    accepts_var_keyword = any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters)
+    if len(positional) >= 3 and positional[2].kind is inspect.Parameter.POSITIONAL_ONLY:
+        seed_by = "position"
+    elif accepts_var_keyword or any(p.name == "seed" and p.kind in named_kinds for p in parameters):
+        seed_by = "keyword"
+    elif len(positional) >= 3 or any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in parameters):
+        seed_by = "position"
+    else:
+        seed_by = None
+
+    if kwargs:
+        reserved = {parameter.name for parameter in positional[:2]}
+        if seed_by == "keyword":
+            reserved.add("seed")
+        elif seed_by == "position" and len(positional) >= 3:
+            reserved.add(positional[2].name)
+        clashing = sorted(set(kwargs) & reserved)
+        if clashing:
+            raise KernelWorkloadError(f"{label}: custom_inputs_kwargs {clashing} clash with entrypoint arguments")
+        unaccepted = sorted(set(kwargs) - {p.name for p in parameters if p.kind in named_kinds})
+        if unaccepted and not accepts_var_keyword:
+            raise KernelWorkloadError(
+                f"{label}: custom_inputs_entrypoint does not accept custom_inputs_kwargs {unaccepted}"
+            )
+
+    if seed_by == "keyword":
+        return custom_inputs_fn(axes_and_scalars, device, seed=seed, **kwargs)
+    if seed_by == "position":
+        return custom_inputs_fn(axes_and_scalars, device, seed, **kwargs)
+    torch.manual_seed(seed)
+    return custom_inputs_fn(axes_and_scalars, device, **kwargs)
+
+
+def _normalize_custom_input_cases(raw_cases: Any, label: str) -> list[tuple[str, dict[str, Any]]]:
+    single = isinstance(raw_cases, Mapping)
+    if single:
+        raw_cases = [raw_cases]
+    elif not isinstance(raw_cases, Sequence) or isinstance(raw_cases, str | bytes | bytearray) or not raw_cases:
+        raise KernelWorkloadError(
+            f"{label}: custom_inputs_entrypoint must return an input mapping or a non-empty sequence of cases, "
+            f"got {type(raw_cases).__name__}"
+        )
+    cases = []
+    for index, raw_case in enumerate(raw_cases):
+        default_name = "default" if single else f"case_{index}"
+        if not isinstance(raw_case, Mapping):
+            raise KernelWorkloadError(
+                f"{label}: custom input case {index} must be a mapping, got {type(raw_case).__name__}"
+            )
+        if isinstance(raw_case.get("inputs"), Mapping) and set(raw_case) <= {"name", "inputs"}:
+            case_name = raw_case.get("name")
+            if case_name is None:
+                case_name = default_name
+            if not isinstance(case_name, str) or not case_name:
+                raise KernelWorkloadError(f"{label}: custom input case {index} has invalid name {case_name!r}")
+            cases.append((case_name, dict(raw_case["inputs"])))
+        else:
+            cases.append((default_name, dict(raw_case)))
+    names = [name for name, _ in cases]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise KernelWorkloadError(f"{label}: duplicate custom input case names {duplicates}")
+    return cases
 
 
 def resolve_torch_dtype(dtype: str, torch: Any) -> Any:
@@ -329,8 +514,6 @@ def _materialize_safetensors_tensor(
     tensor_path = _resolve_safetensors_path(record, raw_path)
 
     try:
-        from safetensors.torch import load_file
-
         values = load_file(tensor_path.as_posix(), device="cpu")
     except (OSError, RuntimeError, ValueError) as exc:
         raise KernelWorkloadError(f"{record.source_label}: unable to load safetensors file {raw_path}: {exc}") from exc
@@ -385,7 +568,7 @@ def _resolved_shape(spec: dict[str, Any], axes: dict[str, int]) -> tuple[int, ..
     if not isinstance(shape, list):
         raise KernelWorkloadError(f"Tensor input requires a list shape, got {shape!r}")
     try:
-        return tuple(axes[dimension] for dimension in shape)
+        return resolve_tensor_shape(shape, axes)
     except KeyError as exc:
         raise KernelWorkloadError(f"Tensor shape references unresolved axis {exc.args[0]!r}") from exc
 
@@ -423,8 +606,8 @@ def _validate_checked_in_policy(payload: dict[str, Any], label: str) -> None:
             f"(only required_matched_ratio may relax to one of {sorted(_MATCHED_RATIO_POLICY)}; "
             "booleans and non-numeric values are rejected even though True == 1.0 in Python)"
         )
-    if payload["eval_mode"] != "full":
-        raise KernelWorkloadError(f"{label}: eval_mode must be 'full'")
+    if payload["eval_mode"] not in ("full", "correctness_only", "benchmark_only"):
+        raise KernelWorkloadError(f"{label}: eval_mode must be 'full', 'correctness_only', or 'benchmark_only'")
 
     try:
         uuid = UUID(payload.get("uuid", ""))
@@ -485,7 +668,14 @@ def _validate_resolvable_constraints(
         for name, spec in definition_axes.items()
         if isinstance(spec, dict) and spec.get("type") == "const"
     }
-    context.update(record.workload.axes)
+    concrete_axes = _concrete_axes(record)
+    context.update(concrete_axes)
+    try:
+        context.update(resolve_definition_axes(definition, concrete_axes, unresolved_axes=_dynamic_axes(record)))
+    except (TypeError, ValueError) as exc:
+        raise KernelWorkloadError(
+            f"{record.source_label}: Definition {definition.get('name')!r} cannot resolve {exc}"
+        ) from exc
     context.update(
         {
             name: descriptor.value
@@ -496,6 +686,11 @@ def _validate_resolvable_constraints(
     context.update(
         {name: None for name, descriptor in record.workload.inputs.items() if isinstance(descriptor, NullInput)}
     )
+    _check_constraints(definition, context, record.source_label)
+
+
+def _check_constraints(definition: dict[str, Any], context: dict[str, Any], label: str) -> None:
+    """Evaluate each constraint whose names are all bound in ``context``; skip the rest."""
     for constraint in definition.get("constraints", []):
         if not isinstance(constraint, str):
             continue
@@ -511,7 +706,42 @@ def _validate_resolvable_constraints(
         except (NameError, TypeError, ValueError):
             continue
         if not holds:
-            raise KernelWorkloadError(f"{record.source_label}: Workload violates Definition constraint: {constraint}")
+            raise KernelWorkloadError(f"{label}: Workload violates Definition constraint: {constraint}")
+
+
+def _dynamic_axes(record: WorkloadRecord) -> dict[str, Any]:
+    return {name: value for name, value in record.workload.axes.items() if not isinstance(value, int)}
+
+
+def _concrete_axes(record: WorkloadRecord) -> dict[str, Any]:
+    return {name: value for name, value in record.workload.axes.items() if isinstance(value, int)}
+
+
+def _validate_dynamic_axis(name: str, axis_range: Any, definition_axes: dict[str, Any], label: str) -> None:
+    """Resolve one correctness-only dynamic axis range to positive integer bounds with at least one valid value."""
+
+    def resolve(field: str) -> int:
+        value = getattr(axis_range, field)
+        if isinstance(value, int):
+            return value
+        referenced = definition_axes.get(value)
+        if not isinstance(referenced, dict) or referenced.get("type") != "const":
+            raise KernelWorkloadError(
+                f"{label}: dynamic axis {name!r} {field} references {value!r}, which is not a const Definition axis"
+            )
+        return referenced["value"]
+
+    low, high, multiple_of = resolve("min"), resolve("max"), resolve("multiple_of")
+    if multiple_of <= 0:
+        raise KernelWorkloadError(f"{label}: dynamic axis {name!r} multiple_of must be positive, got {multiple_of}")
+    if low <= 0 or high <= 0:
+        raise KernelWorkloadError(f"{label}: dynamic axis {name!r} bounds must be positive, got min={low}, max={high}")
+    if low > high:
+        raise KernelWorkloadError(f"{label}: dynamic axis {name!r} min must be <= max, got min={low}, max={high}")
+    if -(-low // multiple_of) * multiple_of > high:
+        raise KernelWorkloadError(
+            f"{label}: dynamic axis {name!r} range has no values divisible by multiple_of={multiple_of}"
+        )
 
 
 def _require_mapping(value: Any, label: str) -> dict[str, Any]:

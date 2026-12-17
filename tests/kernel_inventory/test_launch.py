@@ -2,35 +2,26 @@
 #
 # SPDX-License-Identifier: MIT
 
-import sys
-import types
 from pathlib import Path
 
 import pytest
+import torch
 from pydantic import ValidationError
 
+from tilegym.kernel_inventory.generation import make_solution
+from tilegym.kernel_inventory.generation import solution_to_tilegym_json
+from tilegym.kernel_inventory.generation import validate_tilegym_solution_model
+from tilegym.kernel_inventory.launch import LaunchArgumentBinding
+from tilegym.kernel_inventory.launch import LaunchContractError
+from tilegym.kernel_inventory.launch import RawKernelLaunch
+from tilegym.kernel_inventory.launch import allocate_definition_outputs
+from tilegym.kernel_inventory.launch import inspect_grid_callable
+from tilegym.kernel_inventory.launch import make_launch_context
+from tilegym.kernel_inventory.launch import materialize_launch
+from tilegym.kernel_inventory.launch import resolve_grid
+from tilegym.kernel_inventory.launch import validate_launch_contract
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
-_original_tilegym = sys.modules.get("tilegym")
-if _original_tilegym is None:
-    tilegym_pkg = types.ModuleType("tilegym")
-    tilegym_pkg.__path__ = [str(REPO_ROOT / "src/tilegym")]
-    sys.modules["tilegym"] = tilegym_pkg
-try:
-    from tilegym.kernel_inventory.generation import make_solution
-    from tilegym.kernel_inventory.generation import solution_to_tilegym_json
-    from tilegym.kernel_inventory.generation import validate_tilegym_solution_model
-    from tilegym.kernel_inventory.launch import LaunchArgumentBinding
-    from tilegym.kernel_inventory.launch import LaunchContractError
-    from tilegym.kernel_inventory.launch import RawKernelLaunch
-    from tilegym.kernel_inventory.launch import allocate_definition_outputs
-    from tilegym.kernel_inventory.launch import inspect_grid_callable
-    from tilegym.kernel_inventory.launch import make_launch_context
-    from tilegym.kernel_inventory.launch import materialize_launch
-    from tilegym.kernel_inventory.launch import resolve_grid
-    from tilegym.kernel_inventory.launch import validate_launch_contract
-finally:
-    if _original_tilegym is None:
-        sys.modules.pop("tilegym", None)
 
 
 class FakeTensor:
@@ -712,7 +703,6 @@ def test_definition_drives_output_allocation_and_launch_materialization(tmp_path
 
 
 def test_flatten_view_is_invocation_only_and_shares_tensor_storage():
-    torch = pytest.importorskip("torch")
     definition = {
         "name": "raw_shaped_copy",
         "axes": {"M": {"type": "const", "value": 2}, "N": {"type": "const", "value": 3}},
@@ -743,7 +733,6 @@ def test_flatten_view_is_invocation_only_and_shares_tensor_storage():
 
 
 def test_flatten_view_rejects_noncontiguous_tensors_instead_of_copying():
-    torch = pytest.importorskip("torch")
     definition = {
         "name": "raw_noncontiguous",
         "axes": {"M": {"type": "const", "value": 3}, "N": {"type": "const", "value": 2}},
@@ -762,7 +751,6 @@ def test_flatten_view_rejects_noncontiguous_tensors_instead_of_copying():
 
 
 def test_flatten_view_rejects_noncontiguous_rank_one_tensor():
-    torch = pytest.importorskip("torch")
     definition = {
         "name": "raw_strided_vector",
         "axes": {"N": {"type": "const", "value": 4}},
@@ -963,6 +951,59 @@ def test_context_rejects_axis_conflicts_and_output_allocator_rejects_unresolved_
 
     with pytest.raises(LaunchContractError, match="unresolved axis"):
         allocate_definition_outputs(definition, {"N": 8}, lambda **kwargs: kwargs)
+
+
+def test_output_allocator_resolves_integer_literal_dimensions():
+    definition = {"outputs": {"y": {"shape": ["M", "8"], "dtype": "float32"}}}
+
+    outputs = allocate_definition_outputs(definition, {"M": 3}, lambda **kwargs: kwargs["shape"])
+
+    assert outputs == {"y": (3, 8)}
+
+
+def test_launch_context_checks_integer_literal_input_dimensions():
+    definition = {
+        "name": "op",
+        "axes": {"M": {"type": "var"}},
+        "inputs": {"x": {"shape": ["M", "8"], "dtype": "float32"}},
+        "outputs": {"y": {"shape": ["M", "8"], "dtype": "float32"}},
+    }
+
+    assert make_launch_context(definition, {"x": FakeTensor((3, 8))}).axes == {"M": 3}
+    with pytest.raises(LaunchContractError, match="requires 8"):
+        make_launch_context(definition, {"x": FakeTensor((3, 4))})
+
+
+def test_launch_context_resolves_expression_axes(tmp_path):
+    definition = {
+        "name": "op",
+        "axes": {
+            "M": {"type": "var"},
+            "K": {"type": "var"},
+            "N": {"type": "const", "value": 8},
+            "HALF": {"type": "expr", "expression": "M // 2"},
+            "KN": {"type": "expr", "expression": "K * N"},
+        },
+        "inputs": {"x": {"shape": ["M", "N"], "dtype": "float32"}},
+        "outputs": {"y": {"shape": ["HALF", "N"], "dtype": "float32"}},
+    }
+    launch = RawKernelLaunch(
+        grid=[1],
+        arguments=[
+            {"parameter": "x", "kind": "input", "name": "x"},
+            {"parameter": "half", "kind": "axis", "name": "HALF"},
+        ],
+    )
+
+    context = make_launch_context(definition, {"x": FakeTensor((6, 8))})
+
+    assert context.axes == {"M": 6, "N": 8, "HALF": 3}
+    assert materialize_launch(launch, context, tmp_path).arguments["half"] == 3
+
+    definition["inputs"]["h"] = {"shape": ["HALF"], "dtype": "float32"}
+    assert make_launch_context(definition, {"x": FakeTensor((6, 8)), "h": FakeTensor((3,))}).axes["HALF"] == 3
+    with pytest.raises(LaunchContractError, match="Axis 'HALF' is 4 but Definition expression axis 'HALF'"):
+        make_launch_context(definition, {"x": FakeTensor((6, 8)), "h": FakeTensor((4,))})
 
 
 def test_solution_preserves_launch_while_transient_fib_view_omits_it(tmp_path):

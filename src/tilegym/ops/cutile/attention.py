@@ -129,8 +129,7 @@ def fmha_kernel_impl(
             # Causal mask
             if CAUSAL:
                 mask = mask & (offs_m >= offs_n)  # [TILE_M, TILE_N]
-            mask = ct.where(mask, 0.0, -math.inf)  # [TILE_M, TILE_N]
-            qk += mask
+            qk = ct.where(mask, qk, -math.inf)
 
         # Moving qk_scale multiplication after reduce_max is to improve performance.
         m_ij = max(m_i, ct.max(qk, axis=-1, keepdims=True) * qk_scale)
@@ -317,8 +316,7 @@ def _fmha_fwd_kernel_with_lse(
                 mask = mask & (offs_n < k_seqlen)
             if CAUSAL:
                 mask = mask & (offs_m >= offs_n)
-            mask = ct.where(mask, 0.0, -math.inf)
-            qk += mask
+            qk = ct.where(mask, qk, -math.inf)
 
         m_ij = max(m_i, ct.max(qk, axis=-1, keepdims=True) * qk_scale)
         qk = qk * qk_scale - m_ij
@@ -410,6 +408,7 @@ def _fmha_bwd_dkdv_kernel(
     LSE,  # Passed as 1D flattened
     Delta,  # Passed as 1D flattened
     qk_scale: float,
+    input_pos: int,  # position of query 0 among the keys (S_kv - S_qo)
     TILE_D: ConstInt,
     H_Q: ConstInt,  # Number of query heads
     H_KV: ConstInt,  # Number of KV heads
@@ -466,7 +465,8 @@ def _fmha_bwd_dkdv_kernel(
 
     # Determine loop bounds based on causal masking
     if CAUSAL:
-        start_m = bid_n * TILE_N // TILE_M
+        # First query tile that sees any key of this K/V tile.
+        start_m = max(bid_n * TILE_N - input_pos, 0) // TILE_M
     else:
         start_m = 0
     num_m_tiles = ct.cdiv(q_seqlen, TILE_M)
@@ -521,7 +521,7 @@ def _fmha_bwd_dkdv_kernel(
 
             # Apply causal mask
             if CAUSAL:
-                mask = offs_n <= offs_m  # [TILE_N, TILE_M]: k_pos <= q_pos
+                mask = offs_n <= offs_m + input_pos  # [TILE_N, TILE_M]: k_pos <= q_pos
                 p_t = ct.where(mask, p_t, 0.0)
 
             # Compute dV += P^T @ dO
@@ -562,6 +562,7 @@ def _fmha_bwd_dq_kernel(
     LSE,  # Passed as 1D flattened
     Delta,  # Passed as 1D flattened
     qk_scale: float,
+    input_pos: int,  # position of query 0 among the keys (S_kv - S_qo)
     TILE_D: ConstInt,
     H: ConstInt,
     SEQ_LEN: ConstInt,
@@ -620,8 +621,7 @@ def _fmha_bwd_dq_kernel(
     # Determine loop bounds based on causal masking
     if CAUSAL:
         # Only process K/V tiles where k_pos <= q_pos (at least partially)
-        end_n = ct.cdiv((bid_m + 1) * TILE_M, TILE_N)
-        end_n = min(end_n, ct.cdiv(k_seqlen, TILE_N))
+        end_n = ct.cdiv(min(input_pos + (bid_m + 1) * TILE_M, k_seqlen), TILE_N)
     else:
         end_n = ct.cdiv(k_seqlen, TILE_N)
 
@@ -658,7 +658,7 @@ def _fmha_bwd_dq_kernel(
 
         # Apply causal mask
         if CAUSAL:
-            mask = offs_m >= offs_n  # [TILE_M, TILE_N]: q_pos >= k_pos
+            mask = offs_m + input_pos >= offs_n  # [TILE_M, TILE_N]: q_pos >= k_pos
             p = ct.where(mask, p, 0.0)
 
         # Compute dP = dO @ V^T: [TILE_M, TILE_N]
@@ -796,7 +796,7 @@ def _cutile_autotune_fmha(
             str(q.device),
         )
         if fwd_cache_key not in _fmha_fwd_tune_cache:
-            with ct.compiler_timeout(5):
+            with ct.compiler_timeout(30):
                 result = exhaustive_search(
                     list(_fmha_autotune_configs(hidden_size)),
                     stream,
@@ -881,6 +881,16 @@ def _tile_prefill_fmha(q, k, v, sm_scale, is_causal=True, kernel_configs=None):
     )
 
 
+def _check_fmha_lengths(q, k, is_causal):
+    # K/V always include the query tokens (self-attention, KV-cache decode, chunked
+    # prefill), so S_kv > 0 and, when causal, S_kv >= S_qo. The kernels rely on this:
+    # each causal query attends to at least key 0, so no row has an all-masked softmax.
+    assert k.shape[2] > 0, "cuTile FMHA requires S_kv > 0 (empty K/V is unsupported)"
+    assert not is_causal or k.shape[2] >= q.shape[2], (
+        "cuTile FMHA with is_causal=True requires S_kv >= S_qo (K/V must include the query tokens)"
+    )
+
+
 @register_impl("fmha", backend="cutile")
 def tile_fmha(
     q,
@@ -890,8 +900,11 @@ def tile_fmha(
     is_causal=True,
     **kwargs,
 ):
+    _check_fmha_lengths(q, k, is_causal)
     if scaling is None:
         scaling = 1.0 / math.sqrt(q.size(-1))
+    if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad):
+        return _FlashAttentionFunction.apply(q, k, v, scaling, is_causal)
     kernel_configs = kwargs.get("kernel_configs", None)
     o = _tile_prefill_fmha(q, k, v, scaling, is_causal, kernel_configs)
     return o
@@ -911,6 +924,7 @@ def fmha_forward_with_lse(
         output: Attention output
         lse: Log-sum-exp tensor for backward
     """
+    _check_fmha_lengths(q, k, is_causal)
     q = q.contiguous()
     k = k.contiguous()
     v = v.contiguous()
@@ -956,7 +970,7 @@ def fmha_forward_with_lse(
             o,
             lse_flat,
             sm_scale,
-            0,  # input_pos
+            k_len - q_len,  # input_pos
             hidden_size,
             num_heads,
             batch_size,
@@ -1013,6 +1027,7 @@ def _fmha_backward(
 
     assert num_heads % num_head_kv == 0
     query_group_size = num_heads // num_head_kv
+    input_pos = k_len - q_len
     dq = torch.empty_like(q)
     dk = torch.zeros_like(k)  # Use zeros for GQA accumulation
     dv = torch.zeros_like(v)
@@ -1076,6 +1091,7 @@ def _fmha_backward(
                 lse_flat,
                 delta_flat,
                 sm_scale,
+                input_pos,
                 TILE_D,
                 num_heads,
                 num_head_kv,
@@ -1100,7 +1116,7 @@ def _fmha_backward(
             str(q.device),
         )
         if dkdv_cache_key not in _fmha_bwd_dkdv_tune_cache:
-            with ct.compiler_timeout(5):
+            with ct.compiler_timeout(30):
                 result = exhaustive_search(
                     list(_fmha_bwd_dkdv_autotune_configs(hidden_size)),
                     stream,
@@ -1116,6 +1132,7 @@ def _fmha_backward(
                         lse_flat,
                         delta_flat,
                         sm_scale,
+                        input_pos,
                         TILE_D,
                         num_heads,
                         num_head_kv,
@@ -1147,6 +1164,7 @@ def _fmha_backward(
                 lse_flat,
                 delta_flat,
                 sm_scale,
+                input_pos,
                 TILE_D,
                 num_heads,
                 num_head_kv,
@@ -1177,6 +1195,7 @@ def _fmha_backward(
                 lse_flat,
                 delta_flat,
                 sm_scale,
+                input_pos,
                 TILE_D,
                 num_heads,
                 padded_q_len,
@@ -1199,7 +1218,7 @@ def _fmha_backward(
             str(q.device),
         )
         if dq_cache_key not in _fmha_bwd_dq_tune_cache:
-            with ct.compiler_timeout(5):
+            with ct.compiler_timeout(30):
                 result = exhaustive_search(
                     list(_fmha_bwd_dq_autotune_configs(hidden_size)),
                     stream,
@@ -1214,6 +1233,7 @@ def _fmha_backward(
                         lse_flat,
                         delta_flat,
                         sm_scale,
+                        input_pos,
                         TILE_D,
                         num_heads,
                         padded_q_len,
@@ -1243,6 +1263,7 @@ def _fmha_backward(
                 lse_flat,
                 delta_flat,
                 sm_scale,
+                input_pos,
                 TILE_D,
                 num_heads,
                 padded_q_len,
@@ -1359,13 +1380,4 @@ def tile_fmha_functional(
     Returns:
         output: Attention output [batch, num_heads, seq_len, head_dim]
     """
-    if scaling is None:
-        scaling = 1.0 / math.sqrt(q.size(-1))
-
-    # Check if we're in inference mode (no gradients needed)
-    if not torch.is_grad_enabled() or not (q.requires_grad or k.requires_grad or v.requires_grad):
-        # Use fast inference path
-        return tile_fmha(q, k, v, scaling=scaling, is_causal=is_causal, **kwargs)
-    else:
-        # Use training path with backward support
-        return _FlashAttentionFunction.apply(q, k, v, scaling, is_causal)
+    return tile_fmha(q, k, v, scaling=scaling, is_causal=is_causal, **kwargs)
